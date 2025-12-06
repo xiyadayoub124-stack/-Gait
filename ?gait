@@ -1,0 +1,231 @@
+// App.js
+import React, { useEffect, useState, useRef } from 'react';
+import { StyleSheet, Text, View, Button, TouchableOpacity, Platform, Alert, ScrollView } from 'react-native';
+import { Accelerometer, Gyroscope } from 'expo-sensors';
+import * as FileSystem from 'expo-file-system';
+import * as Sharing from 'expo-sharing';
+import * as tf from '@tensorflow/tfjs';
+import '@tensorflow/tfjs-react-native';
+
+// -------------- CONFIG ----------------
+const SAMPLE_INTERVAL_MS = 50; // sensor update interval
+const WINDOW_SIZE = 40; // number of samples used for feature window (~2s at 20Hz)
+const MODEL_URL = 'https://your-server.com/tfjs_model/model.json'; // <-- Replace with your hosted model.json
+// --------------------------------------
+
+export default function App() {
+  const [isTfReady, setIsTfReady] = useState(false);
+  const [model, setModel] = useState(null);
+  const [recording, setRecording] = useState(false);
+  const [accelSamples, setAccelSamples] = useState([]); // full recorded session for CSV export
+  const bufferRef = useRef([]); // sliding buffer for live features
+  const [prediction, setPrediction] = useState(null);
+  const [status, setStatus] = useState('Idle');
+  const [accelSubs, setAccelSubs] = useState(null);
+  const [gyroSubs, setGyroSubs] = useState(null);
+
+  // initialize tf backend
+  useEffect(() => {
+    (async () => {
+      try {
+        await tf.ready();
+        // tfjs-react-native backend init (this registers the RN CPU backend)
+        // If using @tensorflow/tfjs-react-native v0.x: use tf.ready() only; model loading will use appropriate backend.
+        setIsTfReady(true);
+        console.log('TF ready');
+        // load model
+        const m = await tf.loadLayersModel(MODEL_URL);
+        setModel(m);
+        console.log('Model loaded');
+      } catch (err) {
+        console.warn('TF init/load error:', err);
+        Alert.alert('Model load error', String(err));
+      }
+    })();
+
+    // cleanup on unmount
+    return () => {
+      unsubscribeSensors();
+    };
+  }, []);
+
+  // helpers to subscribe/unsubscribe sensors
+  const subscribeSensors = () => {
+    Accelerometer.setUpdateInterval(SAMPLE_INTERVAL_MS);
+    Gyroscope.setUpdateInterval(SAMPLE_INTERVAL_MS);
+
+    const aSub = Accelerometer.addListener((acc) => {
+      const t = Date.now();
+      const sample = {
+        t,
+        accelX: acc.x ?? 0,
+        accelY: acc.y ?? 0,
+        accelZ: acc.z ?? 0
+      };
+      // add rotation placeholders (not provided by Accelerometer)
+      // We'll merge gyro data separately via gyro listener
+      // Save sample into buffer and session
+      setAccelSamples(prev => [...prev, sample]);
+      bufferRef.current.push({ ...sample, gyroAlpha: 0, gyroBeta: 0, gyroGamma: 0 });
+      // keep buffer length <= some max
+      if (bufferRef.current.length > 200) bufferRef.current.shift();
+    });
+
+    const gSub = Gyroscope.addListener((rot) => {
+      // best-effort: attach gyro values to latest buffer item
+      const last = bufferRef.current[bufferRef.current.length - 1];
+      if (last) {
+        last.gyroAlpha = rot.x ?? last.gyroAlpha ?? 0; // mapping axes may vary
+        last.gyroBeta = rot.y ?? last.gyroBeta ?? 0;
+        last.gyroGamma = rot.z ?? last.gyroGamma ?? 0;
+      }
+    });
+
+    setAccelSubs(aSub);
+    setGyroSubs(gSub);
+    setStatus('Recording');
+  };
+
+  const unsubscribeSensors = () => {
+    try {
+      accelSubs && accelSubs.remove && accelSubs.remove();
+      gyroSubs && gyroSubs.remove && gyroSubs.remove();
+    } catch (e) {}
+    setAccelSubs(null);
+    setGyroSubs(null);
+    setStatus('Idle');
+  };
+
+  // start/stop recording
+  const startRecording = () => {
+    setAccelSamples([]);
+    bufferRef.current = [];
+    setPrediction(null);
+    setRecording(true);
+    subscribeSensors();
+  };
+
+  const stopRecording = () => {
+    setRecording(false);
+    unsubscribeSensors();
+    setStatus(`Stopped. Samples: ${accelSamples.length}`);
+  };
+
+  // compute features for bufferRef.current (mean/std for ax/ay/az)
+  function computeFeaturesFromBuffer() {
+    const buffer = bufferRef.current.slice(-WINDOW_SIZE);
+    if (buffer.length < 6) return null; // not enough data
+    const ax = buffer.map(s => s.accelX);
+    const ay = buffer.map(s => s.accelY);
+    const az = buffer.map(s => s.accelZ);
+
+    function mean(arr) { return arr.reduce((a,b)=>a+b,0)/arr.length; }
+    function std(arr) {
+      const m = mean(arr);
+      return Math.sqrt(arr.reduce((s,x)=>s + (x - m)*(x - m), 0) / arr.length);
+    }
+    const features = [
+      mean(ax), std(ax),
+      mean(ay), std(ay),
+      mean(az), std(az)
+    ];
+    return features;
+  }
+
+  // run inference periodically while recording
+  useEffect(() => {
+    let interval = null;
+    if (recording && model && isTfReady) {
+      interval = setInterval(async () => {
+        const feats = computeFeaturesFromBuffer();
+        if (!feats) return;
+        try {
+          // build tensor and predict
+          const input = tf.tensor2d([feats]);
+          const out = model.predict(input);
+          // out may be tensor or array; ensure we extract scalar
+          const data = await out.data();
+          const prob = Array.isArray(data) ? data[0] : data;
+          setPrediction(prob);
+          setStatus(`Live prediction: ${prob.toFixed(3)}`);
+          tf.dispose([input, out]);
+        } catch (err) {
+          console.warn('Predict error', err);
+        }
+      }, 400); // every 400ms
+    }
+    return () => {
+      if (interval) clearInterval(interval);
+    };
+  }, [recording, model, isTfReady]);
+
+  // export CSV of session
+  const exportCSV = async () => {
+    if (!accelSamples.length) {
+      Alert.alert('No data', 'No samples to export.');
+      return;
+    }
+    const header = 'timestamp,accelX,accelY,accelZ\n';
+    const lines = accelSamples.map(s => `${s.t},${s.accelX},${s.accelY},${s.accelZ}`);
+    const csv = header + lines.join('\n');
+    const path = FileSystem.documentDirectory + `gait_${Date.now()}.csv`;
+    await FileSystem.writeAsStringAsync(path, csv, { encoding: FileSystem.EncodingType.UTF8 });
+    // Share
+    if (await Sharing.isAvailableAsync()) {
+      await Sharing.shareAsync(path);
+    } else {
+      Alert.alert('Saved', `CSV saved to: ${path}`);
+    }
+  };
+
+  return (
+    <View style={styles.container}>
+      <Text style={styles.title}>Gait Data Collector (React Native)</Text>
+      <View style={styles.row}>
+        <TouchableOpacity style={styles.btn} onPress={startRecording} disabled={recording}>
+          <Text style={styles.btnText}>Start</Text>
+        </TouchableOpacity>
+        <TouchableOpacity style={styles.btn} onPress={stopRecording} disabled={!recording}>
+          <Text style={styles.btnText}>Stop</Text>
+        </TouchableOpacity>
+        <TouchableOpacity style={styles.btn} onPress={exportCSV}>
+          <Text style={styles.btnText}>Export CSV</Text>
+        </TouchableOpacity>
+      </View>
+
+      <View style={styles.statusBox}>
+        <Text style={styles.statusLabel}>Status:</Text>
+        <Text>{status}</Text>
+        <Text>TF ready: {isTfReady ? 'yes' : 'no'}</Text>
+        <Text>Model loaded: {model ? 'yes' : 'no'}</Text>
+        <Text>Samples collected: {accelSamples.length}</Text>
+        <Text>Live prediction probability (Parkinsonian): {prediction !== null ? prediction.toFixed(3) : '—'}</Text>
+      </View>
+
+      <ScrollView style={styles.log}>
+        <Text style={styles.logTitle}>Live buffer (last {Math.min(bufferRef.current.length, WINDOW_SIZE)} samples)</Text>
+        {bufferRef.current.slice(-10).map((s, i) => (
+          <Text key={i} style={styles.sample}>
+            {new Date(s.t).toISOString()} — ax:{s.accelX.toFixed(3)} ay:{s.accelY.toFixed(3)} az:{s.accelZ.toFixed(3)}
+          </Text>
+        ))}
+      </ScrollView>
+
+      <View style={{height: 24}} />
+      <Text style={styles.footer}>Note: replace MODEL_URL in App.js with your hosted tfjs model.json.</Text>
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  container: { flex: 1, paddingTop: 48, paddingHorizontal: 16 },
+  title: { fontSize: 20, fontWeight: '600', marginBottom: 12 },
+  row: { flexDirection: 'row', justifyContent: 'space-between', marginBottom: 12 },
+  btn: { backgroundColor: '#2b7cff', padding: 12, borderRadius: 8, flex: 1, marginHorizontal: 6 },
+  btnText: { color: 'white', fontWeight: '600', textAlign: 'center' },
+  statusBox: { padding: 12, borderWidth: 1, borderColor: '#ddd', borderRadius: 8, marginBottom: 12 },
+  log: { flex: 1, borderWidth: 1, borderColor: '#eee', padding: 8, borderRadius: 8 },
+  logTitle: { fontWeight: '600', marginBottom: 6 },
+  sample: { fontFamily: Platform.OS === 'ios' ? 'Courier' : 'monospace', fontSize: 12 },
+  footer: { fontSize: 12, color: '#666' }
+});
